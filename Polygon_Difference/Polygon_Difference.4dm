@@ -1,20 +1,22 @@
 /*---------------------------------------------------------------------
 **   Programmer:           KLP / Microsoft Copilot
-**   Release date:         30 November 2026
+**   Release date:         1 December 2026
 **   12d Model:            V15
-**   Version:              1.0.0
+**   Version:              2.0.0
 **   Macro Name:           Polygon_Difference.4dm
 **   Type:                 SOURCE
 **
-**   Brief description: Creates the polygon difference A minus B.
+**   Brief description: Creates Polygon A minus one or more Source_Box cutters.
 **
 **---------------------------------------------------------------------
 **   Description:
-**   Creates output polygons inside Polygon A and outside Polygon B.
-**   Inputs are closed Super strings containing lines or arcs, native
-**   Circles, or any supported combination. Curves are linearised for
-**   planar topology processing. Topology collections are dynamic and
-**   have no arbitrary vertex or topology count caps.
+**   Polygon A is one base boundary. Polygon B is selected using a
+**   Source_Box and may contain one or more cutters; selected cutters
+**   are treated collectively as the subtraction region. Inputs are
+**   closed Super strings containing lines or arcs, native Circles, or
+**   any supported combination. Curves are linearised for planar
+**   topology processing. Topology collections are dynamic and have no
+**   arbitrary vertex or topology count caps.
 **
 **   Known limitation: output containing holes is not supported.
 **---------------------------------------------------------------------
@@ -47,8 +49,14 @@
 
     Dynamic_Real    pd_ax;
     Dynamic_Real    pd_ay;
+    // All cutting-polygon coordinates are stored in one flat collection.
     Dynamic_Real    pd_bx;
     Dynamic_Real    pd_by;
+    Dynamic_Integer pd_b_start;
+    Dynamic_Integer pd_b_count;
+    Dynamic_Integer pd_b_open_a;
+    Dynamic_Integer pd_b_link_from;
+    Dynamic_Integer pd_b_link_to;
 
     Dynamic_Real    pd_sx1;
     Dynamic_Real    pd_sy1;
@@ -77,8 +85,6 @@
     Dynamic_Integer pd_face_keep;
 
     Integer pd_boundary_contact = 0;
-    Integer pd_proper_crossing  = 0;
-    Integer pd_boundary_overlap = 0;
 }
 
 Integer pd_real_count(Dynamic_Real &items)
@@ -131,6 +137,9 @@ Real pd_clamp01(Real value)
 void pd_reset_storage()
 {
     Null(pd_ax); Null(pd_ay); Null(pd_bx); Null(pd_by);
+    Null(pd_b_start); Null(pd_b_count);
+    Null(pd_b_open_a);
+    Null(pd_b_link_from); Null(pd_b_link_to);
     Null(pd_sx1); Null(pd_sy1); Null(pd_sx2); Null(pd_sy2);
     Null(pd_ssource);
     Null(pd_split_segment); Null(pd_split_t);
@@ -140,8 +149,6 @@ void pd_reset_storage()
     Null(pd_face_nodes); Null(pd_face_start); Null(pd_face_count);
     Null(pd_face_area); Null(pd_face_keep);
     pd_boundary_contact = 0;
-    pd_proper_crossing  = 0;
-    pd_boundary_overlap = 0;
 }
 
 Integer pd_append_point_unique(Dynamic_Real &xs,Dynamic_Real &ys,
@@ -455,6 +462,172 @@ Integer pd_point_in_polygon(Real x,Real y,Dynamic_Real &xs,Dynamic_Real &ys)
     return(inside);
 }
 
+Integer pd_point_in_polygon_range(Real x,Real y,
+                                  Dynamic_Real &xs,Dynamic_Real &ys,
+                                  Integer start,Integer count)
+{
+    if(count < 3) return(0);
+
+    Integer inside = 0;
+    Integer i;
+    Integer j = count;
+    for(i=1;i<=count;i=i+1)
+    {
+        Integer ii = start+i-1;
+        Integer jj = start+j-1;
+        Real xi = pd_real_item(xs,ii);
+        Real yi = pd_real_item(ys,ii);
+        Real xj = pd_real_item(xs,jj);
+        Real yj = pd_real_item(ys,jj);
+
+        if(pd_point_on_segment(x,y,xj,yj,xi,yi,PD_NODE_TOL*0.001) != 0) return(2);
+
+        if((yi > y && yj <= y) || (yj > y && yi <= y))
+        {
+            Real xcross = xi+(y-yi)*(xj-xi)/(yj-yi);
+            if(xcross > x) inside = 1-inside;
+        }
+        j = i;
+    }
+    return(inside);
+}
+
+Integer pd_point_in_any_b(Real x,Real y)
+{
+    Integer cutter_count = pd_integer_count(pd_b_start);
+    Integer on_boundary = 0;
+    Integer i;
+    for(i=1;i<=cutter_count;i=i+1)
+    {
+        Integer status = pd_point_in_polygon_range(x,y,pd_bx,pd_by,
+                                                   pd_integer_item(pd_b_start,i),
+                                                   pd_integer_item(pd_b_count,i));
+        if(status == 1) return(1);
+        if(status == 2) on_boundary = 1;
+    }
+    if(on_boundary != 0) return(2);
+    return(0);
+}
+
+Integer pd_a_relation_to_cutter(Integer cutter_index)
+{
+    Integer start = pd_integer_item(pd_b_start,cutter_index);
+    Integer count = pd_integer_item(pd_b_count,cutter_index);
+    Integer n = pd_real_count(pd_ax);
+    Integer i;
+    for(i=1;i<=n;i=i+1)
+    {
+        Integer status = pd_point_in_polygon_range(pd_real_item(pd_ax,i),
+                                                   pd_real_item(pd_ay,i),
+                                                   pd_bx,pd_by,start,count);
+        if(status != 2) return(status);
+    }
+    return(2);
+}
+
+Integer pd_cutter_has_vertex_in_a(Integer cutter_index)
+{
+    Integer start = pd_integer_item(pd_b_start,cutter_index);
+    Integer count = pd_integer_item(pd_b_count,cutter_index);
+    Integer i;
+    for(i=1;i<=count;i=i+1)
+    {
+        if(pd_point_in_polygon(pd_real_item(pd_bx,start+i-1),
+                               pd_real_item(pd_by,start+i-1),
+                               pd_ax,pd_ay) == 1) return(1);
+    }
+    return(0);
+}
+
+Integer pd_cutters_have_interior_overlap(Integer first_cutter,Integer second_cutter)
+{
+    Integer first_start = pd_integer_item(pd_b_start,first_cutter);
+    Integer first_count = pd_integer_item(pd_b_count,first_cutter);
+    Integer second_start = pd_integer_item(pd_b_start,second_cutter);
+    Integer second_count = pd_integer_item(pd_b_count,second_cutter);
+    Integer i;
+
+    for(i=1;i<=first_count;i=i+1)
+    {
+        if(pd_point_in_polygon_range(pd_real_item(pd_bx,first_start+i-1),
+                                     pd_real_item(pd_by,first_start+i-1),
+                                     pd_bx,pd_by,second_start,second_count) == 1) return(1);
+    }
+    for(i=1;i<=second_count;i=i+1)
+    {
+        if(pd_point_in_polygon_range(pd_real_item(pd_bx,second_start+i-1),
+                                     pd_real_item(pd_by,second_start+i-1),
+                                     pd_bx,pd_by,first_start,first_count) == 1) return(1);
+    }
+    return(0);
+}
+
+Integer pd_cutter_link_exists(Integer first_cutter,Integer second_cutter)
+{
+    Integer n = pd_integer_count(pd_b_link_from);
+    Integer i;
+    for(i=1;i<=n;i=i+1)
+    {
+        Integer a = pd_integer_item(pd_b_link_from,i);
+        Integer b = pd_integer_item(pd_b_link_to,i);
+        if((a == first_cutter && b == second_cutter) ||
+           (a == second_cutter && b == first_cutter)) return(1);
+    }
+    return(0);
+}
+
+Integer pd_add_cutter_link(Integer first_cutter,Integer second_cutter)
+{
+    if(first_cutter == second_cutter) return(0);
+    if(pd_cutter_link_exists(first_cutter,second_cutter) != 0) return(0);
+    if(Append(first_cutter,pd_b_link_from) != 0) return(-1);
+    if(Append(second_cutter,pd_b_link_to) != 0) return(-1);
+    return(0);
+}
+
+Integer pd_link_overlapping_cutters()
+{
+    Integer cutter_count = pd_integer_count(pd_b_start);
+    Integer i;
+    for(i=1;i<=cutter_count;i=i+1)
+    {
+        Integer j;
+        for(j=i+1;j<=cutter_count;j=j+1)
+        {
+            if(pd_cutter_link_exists(i,j) == 0 &&
+               pd_cutters_have_interior_overlap(i,j) != 0)
+            {
+                if(pd_add_cutter_link(i,j) != 0) return(-1);
+            }
+        }
+    }
+    return(0);
+}
+
+void pd_refresh_cutter_open_flags()
+{
+    Integer cutter_count = pd_integer_count(pd_b_start);
+    Integer cutter;
+    for(cutter=1;cutter<=cutter_count;cutter=cutter+1)
+    {
+        Integer has_inside = 0;
+        Integer has_outside = 0;
+        Integer start = pd_integer_item(pd_b_start,cutter);
+        Integer count = pd_integer_item(pd_b_count,cutter);
+        Integer i;
+        for(i=1;i<=count;i=i+1)
+        {
+            Integer status = pd_point_in_polygon(pd_real_item(pd_bx,start+i-1),
+                                                 pd_real_item(pd_by,start+i-1),
+                                                 pd_ax,pd_ay);
+            if(status == 1) has_inside = 1;
+            if(status == 0) has_outside = 1;
+        }
+        if(has_inside != 0 && has_outside != 0)
+            Set_item(pd_b_open_a,cutter,1);
+    }
+}
+
 Real pd_parameter_on_segment(Real px,Real py,Real ax,Real ay,Real bx,Real by)
 {
     Real dx = bx-ax;
@@ -616,7 +789,9 @@ Integer pd_node_boundary_intersections()
         Integer j;
         for(j=i+1;j<=nsegments;j=j+1)
         {
-            if(pd_integer_item(pd_ssource,i) == pd_integer_item(pd_ssource,j)) continue;
+            Integer source_i = pd_integer_item(pd_ssource,i);
+            Integer source_j = pd_integer_item(pd_ssource,j);
+            if(source_i == source_j) continue;
 
             Real ta0=0.0,ta1=0.0,tb0=0.0,tb1=0.0;
             Integer hit = pd_segment_hit(pd_real_item(pd_sx1,i),pd_real_item(pd_sy1,i),
@@ -626,27 +801,43 @@ Integer pd_node_boundary_intersections()
                                          ta0,ta1,tb0,tb1);
             if(hit == 0) continue;
 
-            pd_boundary_contact = 1;
             pd_add_split(i,ta0);
             pd_add_split(j,tb0);
             if(hit == 2)
             {
-                pd_boundary_overlap = 1;
                 pd_add_split(i,ta1);
                 pd_add_split(j,tb1);
             }
-            else
+
+            Real alen = Sqrt(pd_distance2(pd_real_item(pd_sx1,i),pd_real_item(pd_sy1,i),
+                                           pd_real_item(pd_sx2,i),pd_real_item(pd_sy2,i)));
+            Real blen = Sqrt(pd_distance2(pd_real_item(pd_sx1,j),pd_real_item(pd_sy1,j),
+                                           pd_real_item(pd_sx2,j),pd_real_item(pd_sy2,j)));
+            Real atol = PD_NODE_TOL/alen;
+            Real btol = PD_NODE_TOL/blen;
+            Integer proper = 0;
+            if(hit == 1 && ta0 > atol && ta0 < 1.0-atol &&
+                           tb0 > btol && tb0 < 1.0-btol) proper = 1;
+
+            Integer cutter_index = 0;
+            if(source_i == 1 && source_j > 1) cutter_index = source_j-1;
+            if(source_j == 1 && source_i > 1) cutter_index = source_i-1;
+
+            if(cutter_index > 0)
             {
-                Real alen = Sqrt(pd_distance2(pd_real_item(pd_sx1,i),pd_real_item(pd_sy1,i),
-                                               pd_real_item(pd_sx2,i),pd_real_item(pd_sy2,i)));
-                Real blen = Sqrt(pd_distance2(pd_real_item(pd_sx1,j),pd_real_item(pd_sy1,j),
-                                               pd_real_item(pd_sx2,j),pd_real_item(pd_sy2,j)));
-                Real atol = PD_NODE_TOL/alen;
-                Real btol = PD_NODE_TOL/blen;
-                if(ta0 > atol && ta0 < 1.0-atol && tb0 > btol && tb0 < 1.0-btol)
+                pd_boundary_contact = 1;
+                if(hit == 2)
                 {
-                    pd_proper_crossing = 1;
+                    Set_item(pd_b_open_a,cutter_index,1);
                 }
+                if(proper != 0)
+                {
+                    Set_item(pd_b_open_a,cutter_index,1);
+                }
+            }
+            else if(source_i > 1 && source_j > 1 && (hit == 2 || proper != 0))
+            {
+                if(pd_add_cutter_link(source_i-1,source_j-1) != 0) return(-1);
             }
         }
     }
@@ -859,7 +1050,7 @@ Integer pd_classify_ring(Dynamic_Integer &ring,Integer &inside_a,Integer &inside
     Real sx = 0.5*(x1+x2)-dy*offset/length;
     Real sy = 0.5*(y1+y2)+dx*offset/length;
     inside_a = pd_point_in_polygon(sx,sy,pd_ax,pd_ay);
-    inside_b = pd_point_in_polygon(sx,sy,pd_bx,pd_by);
+    inside_b = pd_point_in_any_b(sx,sy);
 
     if(inside_a == 2 || inside_b == 2)
     {
@@ -867,7 +1058,7 @@ Integer pd_classify_ring(Dynamic_Integer &ring,Integer &inside_a,Integer &inside
         sx = 0.5*(x1+x2)-dy*offset/length;
         sy = 0.5*(y1+y2)+dx*offset/length;
         inside_a = pd_point_in_polygon(sx,sy,pd_ax,pd_ay);
-        inside_b = pd_point_in_polygon(sx,sy,pd_bx,pd_by);
+        inside_b = pd_point_in_any_b(sx,sy);
     }
     return(0);
 }
@@ -1006,6 +1197,175 @@ Integer pd_same_selected_element(Element a,Element b)
     Null(amodel);
     Null(bmodel);
     return(same);
+}
+
+Integer pd_load_cutters(Element polygon_a,Dynamic_Element &cutters,
+                        Integer cutter_count,Text &error)
+{
+    Integer i;
+    for(i=1;i<=cutter_count;i=i+1)
+    {
+        Element cutter;
+        if(Get_item(cutters,i,cutter) != 0)
+        {
+            error = "Cutting polygon B "+To_text(i)+" could not be retrieved.";
+            return(-1);
+        }
+
+        if(pd_same_selected_element(polygon_a,cutter) != 0)
+        {
+            Null(cutter);
+            error = "Polygon A is also selected as cutting polygon B "+To_text(i)+".";
+            return(-1);
+        }
+
+        Integer previous_index;
+        for(previous_index=1;previous_index<i;previous_index=previous_index+1)
+        {
+            Element previous;
+            if(Get_item(cutters,previous_index,previous) != 0)
+            {
+                Null(cutter);
+                error = "A previous cutting polygon could not be retrieved for duplicate checking.";
+                return(-1);
+            }
+            Integer duplicate = pd_same_selected_element(previous,cutter);
+            Null(previous);
+            if(duplicate != 0)
+            {
+                Null(cutter);
+                error = "Cutting polygon B "+To_text(i)+" duplicates an earlier selection.";
+                return(-1);
+            }
+        }
+
+        Dynamic_Real xs;
+        Dynamic_Real ys;
+        Text cutter_error = "";
+        if(pd_extract_polygon(cutter,xs,ys,cutter_error) != 0)
+        {
+            Null(xs);
+            Null(ys);
+            Null(cutter);
+            error = "Cutting polygon B "+To_text(i)+": "+cutter_error;
+            return(-1);
+        }
+        if(pd_validate_simple_polygon(xs,ys,cutter_error) != 0)
+        {
+            Null(xs);
+            Null(ys);
+            Null(cutter);
+            error = "Cutting polygon B "+To_text(i)+": "+cutter_error;
+            return(-1);
+        }
+
+        Integer start = pd_real_count(pd_bx)+1;
+        Integer count = pd_real_count(xs);
+        if(Append(xs,pd_bx) != 0)
+        {
+            Null(xs);
+            Null(ys);
+            Null(cutter);
+            error = "Cutting polygon B coordinates could not be stored.";
+            return(-1);
+        }
+        if(Append(ys,pd_by) != 0)
+        {
+            Null(xs);
+            Null(ys);
+            Null(cutter);
+            error = "Cutting polygon B coordinates could not be stored.";
+            return(-1);
+        }
+        if(Append(start,pd_b_start) != 0 || Append(count,pd_b_count) != 0 ||
+           Append(0,pd_b_open_a) != 0)
+        {
+            Null(xs);
+            Null(ys);
+            Null(cutter);
+            error = "Cutting polygon metadata could not be stored.";
+            return(-1);
+        }
+
+        pd_add_polygon_segments(xs,ys,i+1);
+        Null(xs);
+        Null(ys);
+        Null(cutter);
+    }
+    return(0);
+}
+
+Integer pd_analyse_cutter_components(Integer &empty_result,
+                                     Integer &unsupported_internal,
+                                     Text &error)
+{
+    empty_result = 0;
+    unsupported_internal = 0;
+    pd_refresh_cutter_open_flags();
+    if(pd_link_overlapping_cutters() != 0)
+    {
+        error = "The cutting-polygon connectivity could not be stored.";
+        return(-1);
+    }
+
+    Integer cutter_count = pd_integer_count(pd_b_start);
+    Integer cutter;
+    for(cutter=1;cutter<=cutter_count;cutter=cutter+1)
+    {
+        if(pd_a_relation_to_cutter(cutter) == 1)
+        {
+            empty_result = 1;
+            return(0);
+        }
+    }
+
+    Dynamic_Integer connected;
+    for(cutter=1;cutter<=cutter_count;cutter=cutter+1)
+    {
+        if(Append(pd_integer_item(pd_b_open_a,cutter),connected) != 0)
+        {
+            Null(connected);
+            error = "The cutting-polygon connectivity state could not be stored.";
+            return(-1);
+        }
+    }
+
+    Integer changed = 1;
+    while(changed != 0)
+    {
+        changed = 0;
+        Integer link_count = pd_integer_count(pd_b_link_from);
+        Integer link;
+        for(link=1;link<=link_count;link=link+1)
+        {
+            Integer first_cutter = pd_integer_item(pd_b_link_from,link);
+            Integer second_cutter = pd_integer_item(pd_b_link_to,link);
+            Integer first_state = pd_integer_item(connected,first_cutter);
+            Integer second_state = pd_integer_item(connected,second_cutter);
+            if(first_state != 0 && second_state == 0)
+            {
+                Set_item(connected,second_cutter,1);
+                changed = 1;
+            }
+            if(second_state != 0 && first_state == 0)
+            {
+                Set_item(connected,first_cutter,1);
+                changed = 1;
+            }
+        }
+    }
+
+    for(cutter=1;cutter<=cutter_count;cutter=cutter+1)
+    {
+        if(pd_integer_item(connected,cutter) == 0 &&
+           pd_cutter_has_vertex_in_a(cutter) != 0)
+        {
+            unsupported_internal = 1;
+            break;
+        }
+    }
+    Null(connected);
+    return(0);
 }
 
 Integer pd_discard_output_element(Element &output)
@@ -1206,13 +1566,14 @@ Integer pd_write_outputs(Element seed,Model output_model,Integer keep_count,Text
     return(output_count);
 }
 
-Integer pd_run_difference(Element polygon_a,Element polygon_b,Model output_model,Text &message)
+Integer pd_run_difference(Element polygon_a,Dynamic_Element &cutters,
+                          Integer cutter_count,Model output_model,Text &message)
 {
     pd_reset_storage();
 
-    if(pd_same_selected_element(polygon_a,polygon_b) != 0)
+    if(cutter_count <= 0)
     {
-        message = "Polygon A and Polygon B are the same element. No output was created.";
+        message = "Select at least one cutting polygon B.";
         return(0);
     }
 
@@ -1222,54 +1583,47 @@ Integer pd_run_difference(Element polygon_a,Element polygon_b,Model output_model
         message = "Polygon A: "+error;
         return(-1);
     }
-    if(pd_extract_polygon(polygon_b,pd_bx,pd_by,error) != 0)
-    {
-        message = "Polygon B: "+error;
-        return(-1);
-    }
     if(pd_validate_simple_polygon(pd_ax,pd_ay,error) != 0)
     {
         message = "Polygon A: "+error;
         return(-1);
     }
-    if(pd_validate_simple_polygon(pd_bx,pd_by,error) != 0)
+
+    // Polygon A is source 1. Cutting polygons use sources 2 onward.
+    pd_add_polygon_segments(pd_ax,pd_ay,1);
+    if(pd_load_cutters(polygon_a,cutters,cutter_count,error) != 0)
     {
-        message = "Polygon B: "+error;
+        message = error+" No output was created.";
         return(-1);
     }
 
-    // Node both boundaries, build the planar half-edge graph, then classify its bounded faces.
-    pd_add_polygon_segments(pd_ax,pd_ay,1);
-    pd_add_polygon_segments(pd_bx,pd_by,2);
+    // Node A and all B boundaries in one graph so overlapping cutters act as one region.
     if(pd_node_boundary_intersections() != 0)
     {
         message = "Boundary intersection processing for the polygon difference failed.";
         return(-1);
     }
 
-    Integer b_in_a = pd_point_in_polygon(pd_real_item(pd_bx,1),pd_real_item(pd_by,1),pd_ax,pd_ay);
-    Integer a_in_b = pd_point_in_polygon(pd_real_item(pd_ax,1),pd_real_item(pd_ay,1),pd_bx,pd_by);
-
-    if(pd_boundary_contact == 0)
+    Integer empty_result = 0;
+    Integer unsupported_internal = 0;
+    if(pd_analyse_cutter_components(empty_result,unsupported_internal,error) != 0)
     {
-        if(b_in_a == 1)
-        {
-            message = "Polygon B is entirely inside Polygon A. The polygon difference would contain an unsupported hole. No output was created.";
-        }
-        else if(a_in_b == 1)
-        {
-            message = "Polygon A is entirely inside Polygon B. The polygon difference is empty. No output was created.";
-        }
-        else
-        {
-            message = "Polygon A and Polygon B do not overlap. No output was created.";
-        }
+        message = error+" No output was created.";
+        return(-1);
+    }
+    if(empty_result != 0)
+    {
+        message = "Polygon A is entirely inside a cutting polygon. The polygon difference is empty. No output was created.";
         return(0);
     }
-
-    if(pd_proper_crossing == 0 && pd_boundary_overlap == 0 && b_in_a == 1 && a_in_b == 0)
+    if(unsupported_internal != 0)
     {
-        message = "Polygon B is inside Polygon A and touches its boundary. The polygon difference would contain an unsupported hole or self-touching boundary. No output was created.";
+        message = "One or more cutting polygons form an internal hole or self-touching boundary in Polygon A. Hole output is not supported by this version. No output was created.";
+        return(0);
+    }
+    if(pd_boundary_contact == 0)
+    {
+        message = "Polygon A and the selected cutting polygons do not overlap. No output was created.";
         return(0);
     }
 
@@ -1290,7 +1644,7 @@ Integer pd_run_difference(Element polygon_a,Element polygon_b,Model output_model
 
     if(overlap_found == 0)
     {
-        message = "Polygon A and Polygon B have no subtractable overlapping area. No output was created.";
+        message = "Polygon A and the selected cutting polygons have no subtractable overlapping area. No output was created.";
         return(0);
     }
     if(keep_count == 0)
@@ -1306,7 +1660,8 @@ Integer pd_run_difference(Element polygon_a,Element polygon_b,Model output_model
         return(-1);
     }
 
-    message = "Polygon difference complete. Created "+To_text(written)+" output polygon(s).";
+    message = "Polygon difference complete. Created "+To_text(written)+
+              " output polygon(s) using "+To_text(cutter_count)+" cutting polygon(s).";
     return(written);
 }
 
@@ -1321,9 +1676,7 @@ void mainPanel()
     New_Select_Box nsb_a = Create_new_select_box("Polygon A (base boundary)",
                                                   "Select a closed Super string or Circle",
                                                   SELECT_STRING,cmbMsg);
-    New_Select_Box nsb_b = Create_new_select_box("Polygon B (area to remove)",
-                                                  "Select a closed Super string or Circle to subtract",
-                                                  SELECT_STRING,cmbMsg);
+    Source_Box sb_b = Create_source_box("Cutting polygons B (areas to remove)",cmbMsg,0);
     Model_Box mb_output = Create_model_box("Output model",cmbMsg,CHECK_MODEL_CREATE);
 
     ////////////////////////// BUTTON ROW //////////////////////////////
@@ -1337,7 +1690,7 @@ void mainPanel()
 
     /////////////////////// PANEL LAYOUT ///////////////////////////////
     Append(nsb_a,vgroup);
-    Append(nsb_b,vgroup);
+    Append(sb_b,vgroup);
     Append(mb_output,vgroup);
     Append(cmbMsg,vgroup);
     Append(bgroup,vgroup);
@@ -1382,27 +1735,38 @@ void mainPanel()
             if(cmd == "process")
             {
                 Element polygon_a;
-                Element polygon_b;
+                Dynamic_Element cutters;
                 Model output_model;
 
                 if(Validate(nsb_a,polygon_a) == FALSE) break;
-                if(Validate(nsb_b,polygon_b) == FALSE)
+                if(Validate(sb_b,cutters) == FALSE)
                 {
+                    Set_error_message(sb_b,"");
                     Null(polygon_a);
+                    Null(cutters);
+                    break;
+                }
+                Integer cutter_count = 0;
+                Get_number_of_items(cutters,cutter_count);
+                if(cutter_count <= 0)
+                {
+                    Set_error_message(sb_b,"Select at least one cutting polygon");
+                    Null(polygon_a);
+                    Null(cutters);
                     break;
                 }
                 if(Validate(mb_output,GET_MODEL_CREATE,output_model) != MODEL_EXISTS)
                 {
                     Null(polygon_a);
-                    Null(polygon_b);
+                    Null(cutters);
                     break;
                 }
 
                 Text result_message = "";
-                pd_run_difference(polygon_a,polygon_b,output_model,result_message);
+                pd_run_difference(polygon_a,cutters,cutter_count,output_model,result_message);
                 pd_reset_storage();
                 Null(polygon_a);
-                Null(polygon_b);
+                Null(cutters);
                 Null(output_model);
                 Set_data(cmbMsg,result_message);
             }
